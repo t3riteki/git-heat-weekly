@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import textwrap
 from typing import Dict, List, Sequence
-
-import matplotlib.patches as patches
-import matplotlib.pyplot as plt
 
 from .git_extract import Commit
 
@@ -45,6 +43,47 @@ def _intensity_level(count: int, max_hourly: int) -> int:
     return 4
 
 
+def _format_commit_array(
+    commits: Sequence[Commit],
+    max_lines: int = 5,
+    line_width: int = 125,
+) -> List[str]:
+    """Format weekly commit titles as a wrapped `[title1, title2, ...]` array."""
+    if not commits:
+        return ["Commits: []"]
+
+    titles = [" ".join(c.message.split()) for c in commits]
+    full_text = f"Commits: [{', '.join(titles)}]"
+    wrapped = textwrap.wrap(
+        full_text,
+        width=line_width,
+        break_long_words=True,
+        break_on_hyphens=False,
+    )
+    if len(wrapped) <= max_lines:
+        return wrapped
+
+    shown: List[str] = []
+    best_lines: List[str] = []
+    for idx, title in enumerate(titles):
+        candidate = shown + [title]
+        remaining = len(titles) - len(candidate)
+        suffix = f", ... (+{remaining} more)]" if remaining > 0 else "]"
+        text = "Commits: [" + ", ".join(candidate) + suffix
+        lines = textwrap.wrap(
+            text,
+            width=line_width,
+            break_long_words=True,
+            break_on_hyphens=False,
+        )
+        if len(lines) <= max_lines or idx == 0:
+            shown = candidate
+            best_lines = lines
+        else:
+            break
+    return best_lines
+
+
 def render_weekly_heatmap(
     commits: Sequence[Commit],
     start_dt: dt.datetime,
@@ -55,6 +94,14 @@ def render_weekly_heatmap(
     """Render a 7x24 GitHub-style weekly heatmap PNG and return output_path."""
     if theme not in THEMES:
         raise ValueError(f"Unsupported theme {theme!r}. Choose 'dark' or 'light'.")
+
+    try:
+        import matplotlib.patches as patches
+        import matplotlib.pyplot as plt
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "matplotlib is required to render heatmaps. Install with: pip install -r requirements.txt"
+        ) from exc
 
     pal = THEMES[theme]
     bg = str(pal["bg"])
@@ -74,7 +121,12 @@ def render_weekly_heatmap(
     total = sum(daily_totals)
     max_hourly = max((max(row) for row in grid), default=0)
 
-    fig, ax = plt.subplots(figsize=(11.0, 3.7), dpi=200)
+    commit_lines = _format_commit_array(commits)
+    line_h = 0.62
+    y_min = -2.55 - len(commit_lines) * line_h - 0.25
+    fig_height = (8.35 - y_min) / 2.946
+
+    fig, ax = plt.subplots(figsize=(11.0, fig_height), dpi=200)
     fig.patch.set_facecolor(bg)
     ax.set_facecolor(bg)
 
@@ -179,8 +231,19 @@ def render_weekly_heatmap(
         ax.add_patch(lrect)
     ax.text(24.2, -1.75, "More", color=text_muted, fontsize=8.5, va="center", ha="left")
 
+    ax.text(
+        -2.3,
+        -2.68,
+        "\n".join(commit_lines),
+        color=text_muted,
+        fontsize=8.0,
+        va="top",
+        ha="left",
+        linespacing=1.35,
+    )
+
     ax.set_xlim(-2.8, 26.6)
-    ax.set_ylim(-2.55, 8.35)
+    ax.set_ylim(y_min, 8.35)
     ax.axis("off")
 
     plt.tight_layout(pad=0.3)

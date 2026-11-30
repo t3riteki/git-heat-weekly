@@ -55,27 +55,133 @@ def _parse_numstat_line(line: str) -> Tuple[int, int]:
     return added, deleted
 
 
+def _is_remote_url(repo_spec: str) -> bool:
+    lowered = repo_spec.strip().lower()
+    return (
+        lowered.startswith(("https://", "http://", "ssh://", "git://", "file://", "git@"))
+    )
+
+
+def _repo_slug_from_url(url: str) -> str:
+    cleaned = url.rstrip("/")
+    name = cleaned.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    if name.endswith(".git"):
+        name = name[:-4]
+    return name or "repo"
+
+
+def ensure_local_repo(repo_spec: str, cache_dir: Optional[str] = None) -> str:
+    """Return a local git repo path, cloning/fetching remote URLs into cache_dir."""
+    if not _is_remote_url(repo_spec):
+        return os.path.abspath(repo_spec)
+
+    if not cache_dir:
+        raise ValueError(f"cache_dir is required to clone remote repo {repo_spec!r}")
+
+    os.makedirs(cache_dir, exist_ok=True)
+    target_path = os.path.join(cache_dir, _repo_slug_from_url(repo_spec))
+
+    if os.path.isdir(os.path.join(target_path, ".git")):
+        cmd = ["git", "-C", target_path, "fetch", "--all", "--prune"]
+        action = "fetch"
+    elif os.path.isfile(os.path.join(target_path, "HEAD")):
+        # Bare clones lack a default fetch refspec; explicitly update refs/heads/*.
+        cmd = ["git", "-C", target_path, "fetch", "origin", "+refs/heads/*:refs/heads/*", "--prune"]
+        action = "fetch"
+    else:
+        cmd = ["git", "clone", "--mirror", repo_spec, target_path]
+        action = "clone"
+
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"git {action} failed for {repo_spec}: {proc.stderr.strip() or 'unknown error'}"
+        )
+    return target_path
+
+
+def _resolve_branch_arg(abs_path: str, branch: str) -> str:
+    """Return the git revision/flag to pass to git log (defaults to 'main', falling back to HEAD)."""
+    if branch == "--all" or branch.lower() == "all":
+        return "--all"
+    check = subprocess.run(
+        ["git", "-C", abs_path, "rev-parse", "--verify", branch],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if check.returncode == 0:
+        return branch
+    if branch == "main":
+        return "HEAD"
+    raise RuntimeError(f"Branch {branch!r} not found in {abs_path}")
+
+
+def get_first_commit_date(
+    repo_paths: Sequence[str],
+    cache_dir: Optional[str] = None,
+    branch: str = "main",
+) -> Optional[dt.datetime]:
+    """Return the earliest commit timestamp on branch across repo_paths."""
+    earliest: Optional[dt.datetime] = None
+    for raw_path in repo_paths:
+        abs_path = ensure_local_repo(raw_path, cache_dir=cache_dir)
+        rev_arg = _resolve_branch_arg(abs_path, branch)
+        proc = subprocess.run(
+            ["git", "-C", abs_path, "log", rev_arg, "--reverse", "--format=%ad", "--date=iso-strict"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"git log failed for {abs_path}: {proc.stderr.strip() or 'unknown error'}"
+            )
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if line:
+                ts = dt.datetime.fromisoformat(line).replace(tzinfo=None)
+                if earliest is None or ts < earliest:
+                    earliest = ts
+                break
+    return earliest
+
+
 def extract_commits(
     repo_paths: Sequence[str],
     start_dt: dt.datetime,
     end_dt: dt.datetime,
     author: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+    branch: str = "main",
 ) -> List[Commit]:
-    """Run git log across each repo_path and return commits sorted chronologically."""
+    """Run git log across each repo_path (or remote URL) and return commits sorted chronologically."""
     commits: List[Commit] = []
     since_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
     until_str = end_dt.strftime("%Y-%m-%d %H:%M:%S")
 
     for raw_path in repo_paths:
-        abs_path = os.path.abspath(raw_path)
+        abs_path = ensure_local_repo(raw_path, cache_dir=cache_dir)
         repo_name = os.path.basename(abs_path) or abs_path
+        rev_arg = _resolve_branch_arg(abs_path, branch)
 
         cmd = [
             "git",
             "-C",
             abs_path,
             "log",
-            "--all",
+            rev_arg,
             f"--since={since_str}",
             f"--until={until_str}",
             "--date=iso-strict",
@@ -85,7 +191,14 @@ def extract_commits(
         if author:
             cmd.append(f"--author={author}")
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
         if proc.returncode != 0:
             raise RuntimeError(
                 f"git log failed for {abs_path}: {proc.stderr.strip() or 'unknown error'}"
@@ -138,6 +251,36 @@ def extract_commits(
 
     commits.sort(key=lambda c: c.timestamp)
     return commits
+
+
+def save_git_log(
+    commits: Sequence[Commit],
+    start_dt: dt.datetime,
+    end_dt: dt.datetime,
+    output_path: str,
+    author: Optional[str] = None,
+    repos: Sequence[str] = (),
+) -> str:
+    """Write extracted commits for the selected account and window to a log file."""
+    lines: List[str] = [
+        f"# Git Commit Log ({start_dt.strftime('%Y-%m-%d')} to {end_dt.strftime('%Y-%m-%d')})",
+        f"# Account filter: {author or 'All authors'}",
+        f"# Repositories: {', '.join(repos) if repos else 'N/A'}",
+        f"# Total commits: {len(commits)}",
+        "",
+    ]
+    if not commits:
+        lines.append("(No commits recorded in this window.)")
+    else:
+        for c in commits:
+            lines.append(
+                f"{c.timestamp.strftime('%Y-%m-%d %H:%M:%S')} | {c.repo} | {c.sha} | "
+                f"{c.author} | +{c.insertions}/-{c.deletions} ({c.files_changed} files) | {c.message}"
+            )
+    lines.append("")
+    with open(output_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return output_path
 
 
 def demo_commits(start_dt: dt.datetime) -> List[Commit]:
